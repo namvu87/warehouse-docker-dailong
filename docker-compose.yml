@@ -1,0 +1,124 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: warehouse_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-warehouse}
+      POSTGRES_USER: ${DB_USER:-warehouse_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-warehouse_password}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - warehouse_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warehouse_user -d warehouse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    container_name: warehouse_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - warehouse_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend - Laravel
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/backend/Dockerfile
+    container_name: warehouse_backend
+    restart: unless-stopped
+    working_dir: /var/www/html
+    volumes:
+      - ../backend:/var/www/html
+      - ../backend/vendor:/var/www/html/vendor
+      - ../backend/node_modules:/var/www/html/node_modules
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    environment:
+      - APP_ENV=${APP_ENV:-local}
+      - APP_DEBUG=${APP_DEBUG:-true}
+      # DB settings will be read from .env file in backend directory
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - CACHE_DRIVER=redis
+      - SESSION_DRIVER=redis
+      - QUEUE_CONNECTION=redis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - warehouse_network
+    command: >
+      sh -c "composer install --no-interaction &&
+             php artisan key:generate --force || true &&
+             php artisan migrate --force || true &&
+             php artisan serve --host=0.0.0.0 --port=8000"
+
+  # Frontend - Vue.js
+  frontend:
+    build:
+      context: ..
+      dockerfile: docker/frontend/Dockerfile
+    container_name: warehouse_frontend
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ../frontend:/app
+      - ../frontend/node_modules:/app/node_modules
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    environment:
+      # In Docker, use nginx or backend service name
+      # For production/VPS, this should be set to your domain
+      - VITE_API_URL=${VITE_API_URL:-http://nginx}
+    depends_on:
+      - backend
+    networks:
+      - warehouse_network
+    command: sh -c "npm install --legacy-peer-deps || npm install && npm run dev -- --host 0.0.0.0"
+
+  # Nginx - Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: warehouse_nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ../docker/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ../docker/nginx/default.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - backend
+      - frontend
+    networks:
+      - warehouse_network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  warehouse_network:
+    driver: bridge
+
